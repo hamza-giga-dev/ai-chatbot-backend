@@ -1,33 +1,82 @@
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+import json
 
-from app.database.connection import SessionLocal
-from app.graph.workflow import workflow
-from app.schemas.chat import ChatRequest
-from app.services import conversation
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessageChunk, HumanMessage
+from pydantic import BaseModel, Field
 
 router = APIRouter()
 
+LABELS = {"web_search": "Searching the web", "calculator": "Calculating"}
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    thread_id: str = Field(min_length=1)
+
+
+def line(**event) -> str:
+    """One JSON event per line."""
+    return json.dumps(event) + "\n"
+
 
 @router.post("/chat")
-async def chat(request: ChatRequest):
-    conversation_id = request.conversation_id
-    if conversation_id:
-        async with SessionLocal() as session:
-            if not await conversation.exists(session, conversation_id):
-                raise HTTPException(404, "Conversation not found")
+def chat(body: ChatRequest, request: Request):
+    graph = request.app.state.graph
+    config = {"configurable": {"thread_id": body.thread_id}}
+    inputs = {"messages": [HumanMessage(content=body.message)]}
 
-    async def stream():
-        parts: list[str] = []
-        state = {"messages": [m.model_dump() for m in request.messages]}
-        async for chunk, _ in workflow.astream(state, stream_mode="messages"):
-            if chunk.text:
-                parts.append(chunk.text)
-                yield chunk.text
-        if conversation_id:
-            async with SessionLocal() as session:
-                await conversation.save_turn(
-                    session, conversation_id, request.messages[-1].content, "".join(parts)
-                )
+    def generate():
+        try:
+            for mode, data in graph.stream(
+                inputs, config=config, stream_mode=["updates", "messages"]
+            ):
+                # Answer text
+                if mode == "messages":
+                    chunk, metadata = data
+                    if (
+                        metadata.get("langgraph_node") == "model"
+                        and isinstance(chunk, AIMessageChunk)
+                    ):
+                        reason = chunk.response_metadata.get("finish_reason")
+                        if reason:
+                            finish_reason = reason
 
-    return StreamingResponse(stream(), media_type="text/plain; charset=utf-8")
+                            print(
+                                "MODEL FINISH:",
+                                reason,
+                                "| NODE:",
+                                metadata.get("langgraph_node"),
+                            )
+                        if chunk.text:
+                            yield line(type="text", text=chunk.text)
+                    continue
+
+                # Tool steps
+                for node, update in data.items():
+                    if node not in ("model", "tools") or not update:
+                        continue
+                    for msg in update.get("messages", []):
+                        if node == "model":
+                            for call in getattr(msg, "tool_calls", []):
+                                yield line(
+                                    type="step",
+                                    id=call["id"],
+                                    status="running",
+                                    label=LABELS.get(call["name"], call["name"]),
+                                    detail=str(next(iter(call["args"].values()), "")),
+                                )
+                        else:
+                            yield line(
+                                type="step",
+                                id=msg.tool_call_id,
+                                status="error" if msg.status == "error" else "done",
+                            )
+        except Exception as e:
+            print("Chat error:", e)
+            yield line(
+                type="text",
+                text="\n\nI couldn't complete that request. Please try again in a minute.",
+            )
+
+    return StreamingResponse(generate(), media_type="application/x-ndjson")

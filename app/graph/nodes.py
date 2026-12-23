@@ -1,10 +1,30 @@
+import os
+
+from dotenv import load_dotenv
+from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage
 
-from app.graph.prompts import SYSTEM_PROMPT
 from app.graph.state import ChatState
-from app.services.llm import get_llm
+
+load_dotenv()
+
+llm = ChatGroq(
+    model= os.environ.get("GROQ_MODEL"),
+    temperature=0.7,
+    max_tokens=900,
+)
 
 
-async def chatbot(state: ChatState):
-    reply = await get_llm().ainvoke([SystemMessage(SYSTEM_PROMPT), *state["messages"]])
-    return {"messages": [reply]}
+def chatbot_node(state: ChatState):
+
+    system_message = SystemMessage(
+        content="You are a helpful AI assistant."
+    )
+
+    messages = [system_message, *state["messages"]]
+
+    response = llm.invoke(messages)
+
+    return {
+        "messages": [response]
+    }
